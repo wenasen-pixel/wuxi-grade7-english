@@ -906,6 +906,7 @@
     let activeOnEnd = null;
     let stopRaf = null;
     let loadTimeout = null;
+    let activeCleanup = null;
     let playSeq = 0;
     let actx = null;
     let audioPrimed = false;
@@ -1003,6 +1004,7 @@
       playSeq++;
       if (stopRaf) { cancelAnimationFrame(stopRaf); stopRaf = null; }
       if (loadTimeout) { clearTimeout(loadTimeout); loadTimeout = null; }
+      if (activeCleanup) { try { activeCleanup(); } catch {} activeCleanup = null; }
       activeClipEnd = null;
       const cb = activeOnEnd;
       activeOnEnd = null;
@@ -1077,15 +1079,18 @@
       // Start caching Blob in background for future 0ms seeks
       if (!blobCache[packId]) preloadPack(packId);
 
+      let started = false;
       const finishStart = () => {
-        if (seq !== playSeq) return;
+        if (started || seq !== playSeq) return;
+        started = true;
         if (loadTimeout) { clearTimeout(loadTimeout); loadTimeout = null; }
+        if (activeCleanup) { try { activeCleanup(); } catch {} activeCleanup = null; }
         try {
           audioEl.playbackRate = clampedRate;
           audioEl.volume = 1.0;
-          const unmuteAndWatch = () => {
+          audioEl.muted = false;
+          const startWatch = () => {
             if (seq !== playSeq) return;
-            audioEl.muted = false;
             activeClipEnd = targetEnd;
             hideAudioHelp();
             watchClipEnd(seq);
@@ -1096,13 +1101,13 @@
               if (doneSeek) return;
               doneSeek = true;
               audioEl.removeEventListener("seeked", onSeeked);
-              unmuteAndWatch();
+              startWatch();
             };
             audioEl.addEventListener("seeked", onSeeked, { once: true });
             audioEl.currentTime = startSec;
             setTimeout(onSeeked, 350);
           } else {
-            unmuteAndWatch();
+            startWatch();
           }
         } catch {}
       };
@@ -1110,6 +1115,7 @@
       const handleError = (err) => {
         if (seq !== playSeq) return;
         if (loadTimeout) { clearTimeout(loadTimeout); loadTimeout = null; }
+        if (activeCleanup) { try { activeCleanup(); } catch {} activeCleanup = null; }
         activeClipEnd = null;
         const cb = activeOnEnd;
         activeOnEnd = null;
@@ -1136,22 +1142,28 @@
         return true;
       }
 
-      // Switching packs: lock user gesture synchronously via muted play(), then seek + unmute on ready
+      // Switching packs: call audible play() synchronously inside user gesture
+      // (every MP3 starts with 0.15s pure digital silence; loadedmetadata jumps to startSec at t=0)
       try {
         currentPackId = packId;
-        activeClipEnd = null; // wait until seeked
-        audioEl.muted = true;
+        activeClipEnd = null;
+        audioEl.muted = false;
+        audioEl.volume = 1.0;
         audioEl.src = desiredSrc;
         audioEl.load();
 
         const onReady = () => {
-          audioEl.removeEventListener("loadedmetadata", onReady);
-          audioEl.removeEventListener("canplay", onReady);
           finishStart();
           if (audioEl.paused && seq === playSeq) {
             const p2 = audioEl.play();
-            if (p2 && typeof p2.catch === "function") p2.catch(handleError);
+            if (p2 && typeof p2.catch === "function") {
+              p2.catch(err => { if (err && err.name !== "AbortError") handleError(err); });
+            }
           }
+        };
+        activeCleanup = () => {
+          audioEl.removeEventListener("loadedmetadata", onReady);
+          audioEl.removeEventListener("canplay", onReady);
         };
         audioEl.addEventListener("loadedmetadata", onReady, { once: true });
         audioEl.addEventListener("canplay", onReady, { once: true });
